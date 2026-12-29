@@ -13,8 +13,9 @@ A lightweight, loopback-only **tModLoader** bridge mod that connects a live Terr
 - Automatically stops the listener and deletes `bridge.json` (only if the PID matches) on world unload or mod unload.
 - All game-state reads and edits execute on Terraria's main thread via `Main.QueueMainThreadAction` and `ModSystem.PostUpdateEverything` so calls remain responsive while the game window is unfocused.
 
-## Phase 1 Endpoints
+## Endpoints
 
+### Phase 1 — Read & Undo
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/ping` | World info, player name, mod version, undo stack count |
@@ -22,6 +23,18 @@ A lightweight, loopback-only **tModLoader** bridge mod that connects a live Terr
 | `GET` | `/player/inventory?includeBanks=true` | Hotbar, main inventory, coins, ammo, armor, accessories, misc equips, and all 4 personal banks |
 | `POST` | `/world/inspect` | Inspect a live tile rectangle (relative to player or absolute) with counts, top tiles, and ASCII preview |
 | `POST` | `/world/undo` | Pop and restore the last in-memory tile snapshot |
+
+### Phase 2 — Live Building (Relative to Player + Modded Tiles + Undo)
+All Phase 2 endpoints protect chests/dressers/tile entities by default and snapshot the edited area to the in-memory undo stack before modifying tiles.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/world/clear` | Excavate a rectangle (defaults to centered above player's feet) |
+| `POST` | `/world/place-tile` | Place vanilla or modded (`ModName:TileName`) tiles, walls, or liquids |
+| `POST` | `/world/build-arena` | Build a boss arena with spaced platforms, optional border, campfires, Bast statues, Heart Lanterns, Stars in a Bottle, torches, and Sunflowers |
+| `POST` | `/world/build-skybridge` | Build an Asphalt, Platform, or custom/modded skybridge with cleared headroom and optional buffs |
+| `POST` | `/world/dig-hellevator` | Dig a lined shaft to the Underworld with optional torches and rope |
+| `POST` | `/world/build-npc-houses` | Build adjacent valid Terraria NPC houses with doors, work benches, chairs, and torches |
 
 ## Sync & Build
 
