@@ -15,7 +15,7 @@ public sealed record ApiResult(int StatusCode, object Body);
 
 public sealed class BridgeServer : IDisposable
 {
-    public const string ModVersion = "0.2.0";
+    public const string ModVersion = "0.3.0";
     private const int StartPort = 7778;
     private const int EndPort = 7788;
     private const int MaxBodyBytes = 1024 * 1024;
@@ -256,6 +256,10 @@ public sealed class BridgeServer : IDisposable
                         ("POST", "/world/build-skybridge") => WorldBuilders.HandleBuildSkybridge(bodyElem),
                         ("POST", "/world/dig-hellevator") => WorldBuilders.HandleDigHellevator(bodyElem),
                         ("POST", "/world/build-npc-houses") => WorldBuilders.HandleBuildNpcHouses(bodyElem),
+                        ("POST", "/player/give") => PlayerAndWorldActions.HandleGiveItem(bodyElem),
+                        ("POST", "/player/remove") => PlayerAndWorldActions.HandleRemoveItem(bodyElem),
+                        ("POST", "/player/teleport") => PlayerAndWorldActions.HandleTeleport(bodyElem),
+                        ("POST", "/world/control") => PlayerAndWorldActions.HandleWorldControl(bodyElem),
                         _ => new ApiResult(404, new { error = $"Not found: {method} {path}" }),
                     };
                 }, TimeSpan.FromSeconds(15)).ConfigureAwait(false);

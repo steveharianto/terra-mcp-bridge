@@ -36,6 +36,14 @@ All Phase 2 endpoints protect chests/dressers/tile entities by default and snaps
 | `POST` | `/world/dig-hellevator` | Dig a lined shaft to the Underworld with optional torches and rope |
 | `POST` | `/world/build-npc-houses` | Build adjacent valid Terraria NPC houses with doors, work benches, chairs, and torches |
 
+### Phase 3 — Live Inventory, Teleport & World Control
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/player/give` | Give vanilla or modded items (by name, ID, or `ModName:ItemName`) with optional prefix and auto stack splitting |
+| `POST` | `/player/remove` | Remove items from inventory (or banks) by item name/ID or specific slot |
+| `POST` | `/player/teleport` | Teleport to `spawn`, `dungeon`, `underworld`, `left_ocean`, `right_ocean`, or tile `(x, y)` (zero fall damage) |
+| `POST` | `/world/control` | Set time/day/night, rain, blood moon, eclipse, heal player (clearing debuffs only), clear enemies, or spawn NPCs/bosses |
+
 ## Sync & Build
 
 1. Sync this repository into your tModLoader `ModSources` directory:
