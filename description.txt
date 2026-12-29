@@ -1,0 +1,2 @@
+Local loopback HTTP bridge for terra-mcp live inspection and safe in-game editing.
+Exposes authenticated endpoints on 127.0.0.1 only while a world is loaded.
