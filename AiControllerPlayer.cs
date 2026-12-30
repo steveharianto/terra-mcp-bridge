@@ -68,6 +68,8 @@ public sealed class AiControlState
     public int AutoDodgeJumpTicks { get; set; }
     public bool WasJumpHeld { get; set; }
     public long NextAutoBuffMs { get; set; }
+    public long NextAutoBurstMs { get; set; }
+    public long NextAutoEscapeMs { get; set; }
     public int? NavAnchorX { get; set; }
     public Queue<string> PendingKeybinds { get; } = new();
     public string? ActiveKeybind { get; set; }
@@ -118,6 +120,8 @@ public sealed class AiControlState
         AutoDodgeJumpTicks = 0;
         WasJumpHeld = false;
         NextAutoBuffMs = 0;
+        NextAutoBurstMs = 0;
+        NextAutoEscapeMs = 0;
         NavAnchorX = null;
         PendingKeybinds.Clear();
         ActiveKeybind = null;
@@ -267,6 +271,17 @@ public class AiControllerPlayer : ModPlayer
         {
             Player.QuickBuff();
             State.NextAutoBuffMs = now + 15000;
+        }
+        // Auto-queue Calamity Rage / Adrenaline during boss combat (keybind-safe; no-op if unavailable or uncharged)
+        if (State.NavMode == "kite_boss" && State.NavAutoAttack && now >= State.NextAutoBurstMs && State.PendingKeybinds.Count == 0)
+        {
+            NPC? activeBoss = FindBestEnemy(bossOnly: true, maxDistPixels: 3200f);
+            if (activeBoss != null && !activeBoss.dontTakeDamage)
+            {
+                TryQueueModdedKeybind("Rage Mode");
+                TryQueueModdedKeybind("Adrenaline Mode");
+            }
+            State.NextAutoBurstMs = now + 6000;
         }
 
         // 2. Active keybind pulse (modded skills: Rage, Adrenaline, Relocator, etc.)
@@ -652,6 +667,13 @@ public class AiControllerPlayer : ModPlayer
                     if (candidate.active) boss = candidate;
                 }
                 boss ??= FindBestEnemy(bossOnly: true, maxDistPixels: 4500f);
+                // If boss is temporarily invulnerable (SCal hearts/Sepulcher, Providence cocoon), focus damageable adds
+                if (boss != null && boss.dontTakeDamage)
+                {
+                    NPC? vulnAdd = FindBestEnemy(bossOnly: false, maxDistPixels: 2200f, requireVulnerable: true);
+                    if (vulnAdd != null && vulnAdd.whoAmI != boss.whoAmI)
+                        boss = vulnAdd;
+                }
                 boss ??= FindBestEnemy(bossOnly: false, maxDistPixels: 1800f);
                 if (boss == null)
                 {
@@ -689,13 +711,31 @@ public class AiControllerPlayer : ModPlayer
                     else left = true;
                 }
 
-                // Soft arena bounds so kite_boss turns back instead of running off cliffs or into corners
+                // Soft arena bounds + tall border-wall hazard avoidance (e.g., Yharon flame tornadoes)
                 if (!State.NavAnchorX.HasValue)
                     State.NavAnchorX = (int)(Player.Center.X / 16f);
                 float arenaHalfPx = Math.Max(70f, State.PreferredRangeTiles * 3.5f) * 16f;
                 float anchorDx = Player.Center.X - (State.NavAnchorX.Value * 16f);
                 if (anchorDx > arenaHalfPx) { left = true; right = false; State.OrbitDir = -1; }
                 else if (anchorDx < -arenaHalfPx) { right = true; left = false; State.OrbitDir = 1; }
+
+                // Keep inside tall stationary vertical hazard projectiles (e.g., Infernado/Flarenado border walls)
+                float wallLeft = float.NegativeInfinity;
+                float wallRight = float.PositiveInfinity;
+                for (int i = 0; i < Main.maxProjectiles; i++)
+                {
+                    Projectile wp = Main.projectile[i];
+                    if (!wp.active || !wp.hostile || wp.damage <= 0) continue;
+                    if (wp.height >= 180 && Math.Abs(wp.velocity.X) < 1.2f)
+                    {
+                        if (wp.Center.X < Player.Center.X && wp.Right.X > wallLeft)
+                            wallLeft = wp.Right.X;
+                        else if (wp.Center.X > Player.Center.X && wp.Left.X < wallRight)
+                            wallRight = wp.Left.X;
+                    }
+                }
+                if (Player.Center.X - wallLeft < 140f) { right = true; left = false; State.OrbitDir = 1; }
+                else if (wallRight - Player.Center.X < 140f) { left = true; right = false; State.OrbitDir = -1; }
 
                 // Wing-time budgeting: conserve and touch down to recharge when below 25%
                 bool wingLow = Player.wingTimeMax > 0f && Player.wingTime < Player.wingTimeMax * 0.25f && !IsGroundedOrOnPlatform();
@@ -805,19 +845,63 @@ public class AiControllerPlayer : ModPlayer
         public readonly float Radius;
         public readonly float Weight;
         public readonly bool IsProjectile;
+        public readonly bool IsBeam;
+        public readonly Vector2 BeamDir;
+        public readonly float BeamLen;
+        public readonly bool IsWormHead;
 
-        public ThreatVector(Vector2 pos, Vector2 vel, float radius, float weight, bool isProjectile)
+        public ThreatVector(
+            Vector2 pos,
+            Vector2 vel,
+            float radius,
+            float weight,
+            bool isProjectile,
+            bool isBeam = false,
+            Vector2 beamDir = default,
+            float beamLen = 0f,
+            bool isWormHead = false)
         {
             Pos = pos;
             Vel = vel;
             Radius = radius;
             Weight = weight;
             IsProjectile = isProjectile;
+            IsBeam = isBeam;
+            BeamDir = beamDir;
+            BeamLen = beamLen;
+            IsWormHead = isWormHead;
         }
+    }
+
+    private static float DistanceToSegment(Vector2 p, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float lenSq = ab.LengthSquared();
+        if (lenSq < 0.0001f) return Vector2.Distance(p, a);
+        float t = Math.Clamp(Vector2.Dot(p - a, ab) / lenSq, 0f, 1f);
+        return Vector2.Distance(p, a + ab * t);
     }
 
     private static float ClosestApproachDanger(Vector2 playerPos, Vector2 playerVel, in ThreatVector t, float horizonTicks, out float minDist, out float hitTime)
     {
+        if (t.IsBeam && t.BeamLen > 1f)
+        {
+            // Check future player position against the laser/beam ray segment
+            float sampleDist = float.MaxValue;
+            float bestT = 0f;
+            for (float s = 0f; s <= 18f; s += 6f)
+            {
+                Vector2 futureP = playerPos + playerVel * s;
+                float segD = DistanceToSegment(futureP, t.Pos, t.Pos + t.BeamDir * t.BeamLen);
+                if (segD < sampleDist) { sampleDist = segD; bestT = s; }
+            }
+            minDist = sampleDist;
+            hitTime = bestT;
+            if (minDist >= t.Radius) return 0f;
+            float pen = (t.Radius - minDist) / Math.Max(1f, t.Radius);
+            return pen * pen * t.Weight * 1.35f;
+        }
+
         Vector2 relPos = playerPos - t.Pos;
         Vector2 relVel = playerVel - t.Vel;
         float relSpeedSq = relVel.LengthSquared();
@@ -835,7 +919,25 @@ public class AiControllerPlayer : ModPlayer
 
         float penetration = (t.Radius - minDist) / Math.Max(1f, t.Radius);
         float urgency = 1f - (hitTime / Math.Max(1f, horizonTicks)) * 0.55f;
-        return penetration * penetration * t.Weight * urgency;
+        float score = penetration * penetration * t.Weight * urgency;
+
+        // Penalize moving parallel to a rushing worm head (DoG/Destroyer/Wyrm) so dodging favors perpendicular sidesteps
+        if (t.IsWormHead && t.Vel.LengthSquared() > 16f && playerVel.LengthSquared() > 1f)
+        {
+            Vector2 pDir = Vector2.Normalize(playerVel);
+            Vector2 wDir = Vector2.Normalize(t.Vel);
+            float alignment = Math.Abs(Vector2.Dot(pDir, wDir));
+            score *= (0.75f + alignment * 0.65f);
+        }
+        return score;
+    }
+
+    private void TryQueueModdedKeybind(string name)
+    {
+        if (State.PendingKeybinds.Count < 4 && !State.PendingKeybinds.Contains(name))
+        {
+            State.PendingKeybinds.Enqueue(name);
+        }
     }
 
     private void ApplyAutoDodge(ref bool left, ref bool right, ref bool jump, ref bool drop)
@@ -851,7 +953,8 @@ public class AiControllerPlayer : ModPlayer
         bool grounded = IsGroundedOrOnPlatform();
         bool canJump = grounded || Player.wingTime > 0f;
 
-        // Threat 1: hostile projectiles heading near the player (trajectory / closest-point-of-approach)
+        // Threat 1: hostile projectiles (including elongated/laser beam segment geometry)
+        int denseProjCount = 0;
         for (int i = 0; i < Main.maxProjectiles; i++)
         {
             Projectile proj = Main.projectile[i];
@@ -859,11 +962,32 @@ public class AiControllerPlayer : ModPlayer
                 continue;
 
             float dist = Vector2.Distance(Player.Center, proj.Center);
-            if (dist > ProjScanRadius || dist < 1f)
+            bool isElongated =
+                (proj.width >= 96 && proj.height <= 40) ||
+                (proj.height >= 96 && proj.width <= 40) ||
+                (proj.velocity.LengthSquared() > 36f && proj.extraUpdates >= 2 && dist < 900f);
+            float maxScan = isElongated ? 950f : ProjScanRadius;
+            if (dist > maxScan || dist < 1f)
                 continue;
 
-            float hitRadius = Math.Max(proj.width, proj.height) * 0.55f + 56f;
-            var tv = new ThreatVector(proj.Center, proj.velocity, hitRadius, 3.0f, true);
+            if (dist < 360f) denseProjCount++;
+
+            ThreatVector tv;
+            if (isElongated)
+            {
+                Vector2 bDir = proj.velocity.LengthSquared() > 0.01f
+                    ? Vector2.Normalize(proj.velocity)
+                    : (proj.width >= proj.height ? Vector2.UnitX : Vector2.UnitY);
+                float bLen = Math.Max(Math.Max(proj.width, proj.height), 480f);
+                float bRad = Math.Min(proj.width, proj.height) * 0.55f + 44f;
+                tv = new ThreatVector(proj.Center, Vector2.Zero, bRad, 4.5f, true, isBeam: true, beamDir: bDir, beamLen: bLen);
+            }
+            else
+            {
+                float hitRadius = Math.Max(proj.width, proj.height) * 0.55f + 56f;
+                tv = new ThreatVector(proj.Center, proj.velocity, hitRadius, 3.0f, true);
+            }
+
             float danger = ClosestApproachDanger(Player.Center, Player.velocity, tv, HorizonTicks, out float minDist, out float tti);
             if (danger <= 0f && dist > 110f)
                 continue;
@@ -871,18 +995,21 @@ public class AiControllerPlayer : ModPlayer
             threats.Add(tv);
 
             Vector2 toPlayer = Player.Center - proj.Center;
-            if (dist < 300f && Math.Abs(toPlayer.Y) < 92f && Math.Abs(proj.velocity.X) > Math.Abs(proj.velocity.Y) * 1.15f && tti < 30f)
+            if (!isElongated && dist < 300f && Math.Abs(toPlayer.Y) < 92f && Math.Abs(proj.velocity.X) > Math.Abs(proj.velocity.Y) * 1.15f && tti < 30f)
             {
                 shouldJumpOver = true;
             }
 
-            if (minDist < hitRadius && tti < nearestImminentTti)
+            if (minDist < tv.Radius && tti < nearestImminentTti)
             {
                 nearestImminentTti = tti;
-                nearestImminentDist = dist;
+                nearestImminentDist = isElongated ? minDist : dist;
                 nearestRelX = toPlayer;
             }
         }
+        bool microDodge = denseProjCount >= 5;
+        if (microDodge)
+            shouldJumpOver = false;
 
         // Threat 2: close contact enemies & dashing bosses
         for (int i = 0; i < Main.maxNPCs; i++)
@@ -898,7 +1025,7 @@ public class AiControllerPlayer : ModPlayer
                 continue;
 
             float weight = isWormHead ? 6.0f : (npc.boss ? 4.2f : 2.6f);
-            var tv = new ThreatVector(npc.Center, npc.velocity, dangerRadius, weight, false);
+            var tv = new ThreatVector(npc.Center, npc.velocity, dangerRadius, weight, false, isWormHead: isWormHead);
             float danger = ClosestApproachDanger(Player.Center, Player.velocity, tv, HorizonTicks, out float minDist, out float tti);
             if (danger <= 0f && dist > dangerRadius)
                 continue;
@@ -924,7 +1051,9 @@ public class AiControllerPlayer : ModPlayer
 
         // Acceleration-aware horizontal speed so low-mobility starter gear stays realistic
         float maxH = Math.Max(5.5f, Math.Abs(Player.maxRunSpeed) * 1.1f);
-        float baseH = Math.Min(maxH, Math.Max(4.2f, Math.Abs(Player.velocity.X) + 3.5f));
+        float baseH = microDodge
+            ? Math.Min(3.4f, maxH)
+            : Math.Min(maxH, Math.Max(4.2f, Math.Abs(Player.velocity.X) + 3.5f));
         float jumpV = canJump ? -8.5f : 0f;
         float dropV = grounded ? 2.5f : 7.5f;
 
@@ -991,7 +1120,9 @@ public class AiControllerPlayer : ModPlayer
         }
 
         // Trigger shield/accessory dash ONLY in a direction verified to reduce total threat score
-        if ((nearestImminentDist < 145f || nearestImminentTti < 12f) && State.DashTicksRemaining <= 0 && Player.dashDelay == 0)
+        // In dense bullet-hell micro-dodge mode, only dash if an unavoidable hit is imminent (< 8 ticks)
+        bool dashAllowed = !microDodge || nearestImminentTti < 8f;
+        if (dashAllowed && (nearestImminentDist < 145f || nearestImminentTti < 12f) && State.DashTicksRemaining <= 0 && Player.dashDelay == 0)
         {
             float dashLeftScore = 0f;
             float dashRightScore = 0f;
@@ -1009,6 +1140,14 @@ public class AiControllerPlayer : ModPlayer
                 State.DashDirection = dashLeftScore < dashRightScore ? -1 : 1;
                 State.DashTicksRemaining = 4;
             }
+        }
+
+        // Last-resort Normality Relocator / emergency escape when boxed in with high unavoidable danger
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (bestScore > 2.2f && nearestImminentTti < 14f && nowMs >= State.NextAutoEscapeMs && !Player.HasBuff(BuffID.ChaosState))
+        {
+            TryQueueModdedKeybind("Normality Relocator");
+            State.NextAutoEscapeMs = nowMs + 8000;
         }
     }
 
@@ -1077,10 +1216,13 @@ public class AiControllerPlayer : ModPlayer
                (tBelow.LiquidAmount > 0 && tBelow.LiquidType == LiquidID.Lava);
     }
 
-    private NPC? FindBestEnemy(bool bossOnly, float maxDistPixels)
+    private NPC? FindBestEnemy(bool bossOnly, float maxDistPixels, bool requireVulnerable = false)
     {
-        NPC? best = null;
-        float bestDist = maxDistPixels;
+        NPC? bestVuln = null;
+        float bestVulnDist = maxDistPixels;
+        NPC? bestAny = null;
+        float bestAnyDist = maxDistPixels;
+
         for (int i = 0; i < Main.maxNPCs; i++)
         {
             NPC n = Main.npc[i];
@@ -1089,13 +1231,18 @@ public class AiControllerPlayer : ModPlayer
             if (bossOnly && !n.boss)
                 continue;
             float d = Vector2.Distance(Player.Center, n.Center);
-            if (d < bestDist)
+            if (!n.dontTakeDamage && d < bestVulnDist)
             {
-                bestDist = d;
-                best = n;
+                bestVulnDist = d;
+                bestVuln = n;
+            }
+            if (d < bestAnyDist)
+            {
+                bestAnyDist = d;
+                bestAny = n;
             }
         }
-        return best;
+        return requireVulnerable ? bestVuln : (bestVuln ?? bestAny);
     }
 
     private int FindNearestDroppedItem(float maxDistPixels)
