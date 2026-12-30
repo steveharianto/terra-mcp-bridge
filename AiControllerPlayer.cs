@@ -67,6 +67,8 @@ public sealed class AiControlState
     public int GrapplePulseTicks { get; set; }
     public int AutoDodgeJumpTicks { get; set; }
     public bool WasJumpHeld { get; set; }
+    public long NextAutoBuffMs { get; set; }
+    public int? NavAnchorX { get; set; }
     public Queue<string> PendingKeybinds { get; } = new();
     public string? ActiveKeybind { get; set; }
     public int ActiveKeybindTicks { get; set; }
@@ -115,6 +117,8 @@ public sealed class AiControlState
         GrapplePulseTicks = 0;
         AutoDodgeJumpTicks = 0;
         WasJumpHeld = false;
+        NextAutoBuffMs = 0;
+        NavAnchorX = null;
         PendingKeybinds.Clear();
         ActiveKeybind = null;
         ActiveKeybindTicks = 0;
@@ -243,7 +247,7 @@ public class AiControllerPlayer : ModPlayer
         if (!State.Active && State.NavMode == "none")
             return;
 
-        // 1. Auto-heal reflex
+        // 1. Auto-heal, auto-mana, and auto-buff reflexes
         if (State.AutoHeal && Player.statLifeMax2 > 0)
         {
             float hpRatio = (float)Player.statLife / Player.statLifeMax2;
@@ -251,6 +255,18 @@ public class AiControllerPlayer : ModPlayer
             {
                 Player.QuickHeal();
             }
+        }
+        if ((State.NavMode == "kite_boss" || State.AutoHeal) && Player.statManaMax2 > 0 && (State.Attack || State.NavAutoAttack))
+        {
+            if (Player.statMana < Math.Max(20, (int)(Player.statManaMax2 * 0.2f)) && Player.HeldItem != null && Player.HeldItem.mana > 0)
+            {
+                Player.QuickMana();
+            }
+        }
+        if (State.NavMode == "kite_boss" && now >= State.NextAutoBuffMs)
+        {
+            Player.QuickBuff();
+            State.NextAutoBuffMs = now + 15000;
         }
 
         // 2. Active keybind pulse (modded skills: Rage, Adrenaline, Relocator, etc.)
@@ -321,7 +337,7 @@ public class AiControllerPlayer : ModPlayer
             Player.controlDownHold = true;
         }
 
-        // 7. Virtual aim (does not hijack OS cursor)
+        // 7. Virtual aim (does not hijack OS cursor) with velocity + gravity arc lead
         if (targetPos.HasValue)
         {
             Vector2 aimWorld = targetPos.Value;
@@ -329,7 +345,19 @@ public class AiControllerPlayer : ModPlayer
             {
                 float dist = Vector2.Distance(Player.Center, aimWorld);
                 float travelSec = Math.Clamp(dist / (Player.HeldItem.shootSpeed * 60f), 0f, 1.2f);
-                aimWorld += targetVel * (travelSec * 60f * 0.75f);
+                float travelTicks = travelSec * 60f;
+                aimWorld += targetVel * (travelTicks * 0.75f);
+
+                // Simple gravity lift for slow arrows / throwing weapons
+                bool gravityArc =
+                    Player.HeldItem.useAmmo == AmmoID.Arrow ||
+                    (Player.HeldItem.shootSpeed < 13f &&
+                     (Player.HeldItem.DamageType == DamageClass.Ranged || Player.HeldItem.DamageType == DamageClass.Throwing));
+                if (gravityArc)
+                {
+                    float dropPx = Math.Min(180f, 0.5f * 0.14f * travelTicks * travelTicks);
+                    aimWorld.Y -= dropPx;
+                }
             }
             ApplyVirtualAim(aimWorld);
         }
@@ -661,20 +689,47 @@ public class AiControllerPlayer : ModPlayer
                     else left = true;
                 }
 
-                // Vertical spacing: jump/fly to stay near boss altitude, hop over horizontal approaches, or recover wing height
+                // Soft arena bounds so kite_boss turns back instead of running off cliffs or into corners
+                if (!State.NavAnchorX.HasValue)
+                    State.NavAnchorX = (int)(Player.Center.X / 16f);
+                float arenaHalfPx = Math.Max(70f, State.PreferredRangeTiles * 3.5f) * 16f;
+                float anchorDx = Player.Center.X - (State.NavAnchorX.Value * 16f);
+                if (anchorDx > arenaHalfPx) { left = true; right = false; State.OrbitDir = -1; }
+                else if (anchorDx < -arenaHalfPx) { right = true; left = false; State.OrbitDir = 1; }
+
+                // Wing-time budgeting: conserve and touch down to recharge when below 25%
+                bool wingLow = Player.wingTimeMax > 0f && Player.wingTime < Player.wingTimeMax * 0.25f && !IsGroundedOrOnPlatform();
+
+                // Vertical spacing: jump/fly to stay near boss altitude, hop over horizontal approaches, or recharge wings
                 bool bossApproachingHoriz =
                     Math.Abs(dy) < 110f &&
                     dist < 260f &&
                     ((dx > 0f && boss.velocity.X < -2.2f) || (dx < 0f && boss.velocity.X > 2.2f));
-                if (dy < -72f || bossApproachingHoriz || (dist < 180f && Math.Abs(dy) < 72f && (Player.wingTime > 0f || IsGroundedOrOnPlatform())))
+                if (wingLow && dy > -180f)
+                {
+                    jump = false;
+                    drop = true;
+                }
+                else if (dy < -72f || bossApproachingHoriz || (dist < 180f && Math.Abs(dy) < 72f && (Player.wingTime > 0f || IsGroundedOrOnPlatform())))
                     jump = true;
                 else if (dy > 140f)
                     drop = true;
 
-                // Keep clearing obstacles in the moving direction
+                // Keep clearing obstacles or flip away from tall arena walls
                 int moveDir = right ? 1 : (left ? -1 : 0);
                 if (moveDir != 0 && HasObstacleAhead(moveDir))
-                    jump = true;
+                {
+                    if (HasWallAhead(moveDir))
+                    {
+                        State.OrbitDir = -moveDir;
+                        left = State.OrbitDir < 0;
+                        right = State.OrbitDir > 0;
+                    }
+                    else
+                    {
+                        jump = true;
+                    }
+                }
                 break;
 
             case "explore":
@@ -708,6 +763,21 @@ public class AiControllerPlayer : ModPlayer
             jump = true;
         if (dy > 48f && Math.Abs(dx) < 160f)
             drop = true;
+    }
+
+    private bool HasWallAhead(int dir)
+    {
+        int checkX = Math.Clamp((int)(Player.Center.X / 16f) + dir * 2, 0, Main.maxTilesX - 1);
+        int footY = (int)((Player.position.Y + Player.height) / 16f);
+        int solidCount = 0;
+        for (int dy = 1; dy <= 5; dy++)
+        {
+            int ty = Math.Clamp(footY - dy, 0, Main.maxTilesY - 1);
+            Tile t = Main.tile[checkX, ty];
+            if (t.HasUnactuatedTile && Main.tileSolid[t.TileType] && !Main.tileSolidTop[t.TileType])
+                solidCount++;
+        }
+        return solidCount >= 4;
     }
 
     private bool IsGroundedOrOnPlatform()
@@ -822,11 +892,13 @@ public class AiControllerPlayer : ModPlayer
                 continue;
 
             float dist = Vector2.Distance(Player.Center, npc.Center);
-            float dangerRadius = Math.Max(npc.width, npc.height) * 0.7f + 165f;
+            bool isWormHead = npc.aiStyle == 6 && npc.realLife == -1;
+            float dangerRadius = Math.Max(npc.width, npc.height) * 0.7f + (isWormHead ? 210f : 165f);
             if (dist > dangerRadius + 160f || dist < 1f)
                 continue;
 
-            var tv = new ThreatVector(npc.Center, npc.velocity, dangerRadius, npc.boss ? 4.2f : 2.6f, false);
+            float weight = isWormHead ? 6.0f : (npc.boss ? 4.2f : 2.6f);
+            var tv = new ThreatVector(npc.Center, npc.velocity, dangerRadius, weight, false);
             float danger = ClosestApproachDanger(Player.Center, Player.velocity, tv, HorizonTicks, out float minDist, out float tti);
             if (danger <= 0f && dist > dangerRadius)
                 continue;
@@ -850,8 +922,9 @@ public class AiControllerPlayer : ModPlayer
         if (threats.Count == 0)
             return;
 
-        // Score candidate escape moves so opposite-side threats NEVER cancel out
-        float baseH = Math.Max(6.5f, Math.Abs(Player.maxRunSpeed) * 1.15f);
+        // Acceleration-aware horizontal speed so low-mobility starter gear stays realistic
+        float maxH = Math.Max(5.5f, Math.Abs(Player.maxRunSpeed) * 1.1f);
+        float baseH = Math.Min(maxH, Math.Max(4.2f, Math.Abs(Player.velocity.X) + 3.5f));
         float jumpV = canJump ? -8.5f : 0f;
         float dropV = grounded ? 2.5f : 7.5f;
 
@@ -917,12 +990,25 @@ public class AiControllerPlayer : ModPlayer
             }
         }
 
-        // Trigger shield/accessory dash away from the most imminent hit
+        // Trigger shield/accessory dash ONLY in a direction verified to reduce total threat score
         if ((nearestImminentDist < 145f || nearestImminentTti < 12f) && State.DashTicksRemaining <= 0 && Player.dashDelay == 0)
         {
-            int dashDir = right ? 1 : (left ? -1 : (nearestRelX.X >= 0f ? 1 : -1));
-            State.DashDirection = dashDir;
-            State.DashTicksRemaining = 4;
+            float dashLeftScore = 0f;
+            float dashRightScore = 0f;
+            Vector2 dashLeftVel = new Vector2(-14f, Player.velocity.Y * 0.5f);
+            Vector2 dashRightVel = new Vector2(14f, Player.velocity.Y * 0.5f);
+            for (int t = 0; t < threats.Count; t++)
+            {
+                dashLeftScore += ClosestApproachDanger(Player.Center, dashLeftVel, threats[t], HorizonTicks, out _, out _);
+                dashRightScore += ClosestApproachDanger(Player.Center, dashRightVel, threats[t], HorizonTicks, out _, out _);
+            }
+
+            float bestDashScore = Math.Min(dashLeftScore, dashRightScore);
+            if (bestDashScore < bestScore - 0.15f)
+            {
+                State.DashDirection = dashLeftScore < dashRightScore ? -1 : 1;
+                State.DashTicksRemaining = 4;
+            }
         }
     }
 
