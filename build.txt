@@ -1,5 +1,5 @@
 displayName = Terra MCP Bridge
 author = steveharianto
-version = 0.3.0
+version = 0.4.0
 side = Both
 buildIgnore = .git/*, .gitignore, README.md, LICENSE, scripts/*, *.csproj, *.sln, bin/*, obj/*, .vs/*, .vscode/*

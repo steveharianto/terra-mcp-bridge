@@ -431,7 +431,7 @@ public static class PlayerAndWorldActions
             Main.NewText($"[TerraMcpBridge] {message}", 120, 220, 180);
     }
 
-    private static bool TryResolveItem(string spec, out int itemType, out string internalId, out string displayName)
+    internal static bool TryResolveItem(string spec, out int itemType, out string internalId, out string displayName)
     {
         spec = spec.Trim();
         if (int.TryParse(spec, out int numeric) && numeric > 0 && numeric < ItemLoader.ItemCount)
@@ -513,7 +513,7 @@ public static class PlayerAndWorldActions
         return false;
     }
 
-    private static string FormatItemInternalId(int itemType)
+    internal static string FormatItemInternalId(int itemType)
     {
         ModItem? mi = ItemLoader.GetItem(itemType);
         if (mi != null)

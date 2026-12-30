@@ -15,7 +15,7 @@ public sealed record ApiResult(int StatusCode, object Body);
 
 public sealed class BridgeServer : IDisposable
 {
-    public const string ModVersion = "0.3.0";
+    public const string ModVersion = "0.4.0";
     private const int StartPort = 7778;
     private const int EndPort = 7788;
     private const int MaxBodyBytes = 1024 * 1024;
@@ -238,6 +238,33 @@ public sealed class BridgeServer : IDisposable
             if (!string.IsNullOrEmpty(includeBanksParam) && bool.TryParse(includeBanksParam, out bool parsed))
                 includeBanks = parsed;
 
+            int visionW = ParseQueryInt(ctx.Request.QueryString["visionW"], 45);
+            int visionH = ParseQueryInt(ctx.Request.QueryString["visionH"], 27);
+            int radius = ParseQueryInt(ctx.Request.QueryString["radius"], 50);
+
+            int? mapX = ParseQueryOptInt(ctx.Request.QueryString["x"]);
+            int? mapY = ParseQueryOptInt(ctx.Request.QueryString["y"]);
+            int? mapW = ParseQueryOptInt(ctx.Request.QueryString["width"]);
+            int? mapH = ParseQueryOptInt(ctx.Request.QueryString["height"]);
+            int mapCols = ParseQueryInt(ctx.Request.QueryString["cols"], 100);
+            int mapRows = ParseQueryInt(ctx.Request.QueryString["rows"], 32);
+            bool exploredOnly = bool.TryParse(ctx.Request.QueryString["exploredOnly"], out bool expParsed) && expParsed;
+            string? recipeQuery = ctx.Request.QueryString["query"];
+            bool craftableOnly = bool.TryParse(ctx.Request.QueryString["craftableOnly"], out bool coParsed) && coParsed;
+            int recipeLimit = ParseQueryInt(ctx.Request.QueryString["limit"], 60);
+
+            int waitMs = 0;
+            bool observeAfter = false;
+            if (bodyElem.HasValue && bodyElem.Value.ValueKind == JsonValueKind.Object)
+            {
+                if (bodyElem.Value.TryGetProperty("waitMs", out var wm) && wm.TryGetInt32(out int wmi))
+                    waitMs = Math.Clamp(wmi, 0, 10000);
+                if (bodyElem.Value.TryGetProperty("observeAfter", out var oa) && (oa.ValueKind == JsonValueKind.True || oa.ValueKind == JsonValueKind.False))
+                    observeAfter = oa.GetBoolean();
+                else if (waitMs > 0)
+                    observeAfter = true;
+            }
+
             ApiResult result;
             try
             {
@@ -248,6 +275,10 @@ public sealed class BridgeServer : IDisposable
                         ("GET", "/ping") => Handlers.HandlePing(),
                         ("GET", "/player/state") => Handlers.HandlePlayerState(),
                         ("GET", "/player/inventory") => Handlers.HandlePlayerInventory(includeBanks),
+                        ("GET", "/ai/observe") => AiPerception.HandleObserve(visionW, visionH, radius),
+                        ("GET", "/ai/map") => AiPerception.HandleWorldMap(mapX, mapY, mapW, mapH, mapCols, mapRows, exploredOnly),
+                        ("GET", "/ai/skills") => AiPerception.HandleListSkills(),
+                        ("GET", "/ai/recipes") => CraftingActions.HandleListRecipes(recipeQuery, craftableOnly, recipeLimit),
                         ("POST", "/world/inspect") => Handlers.HandleWorldInspect(bodyElem),
                         ("POST", "/world/undo") => Handlers.HandleWorldUndo(),
                         ("POST", "/world/clear") => WorldBuilders.HandleClearRect(bodyElem),
@@ -259,10 +290,28 @@ public sealed class BridgeServer : IDisposable
                         ("POST", "/player/give") => PlayerAndWorldActions.HandleGiveItem(bodyElem),
                         ("POST", "/player/remove") => PlayerAndWorldActions.HandleRemoveItem(bodyElem),
                         ("POST", "/player/teleport") => PlayerAndWorldActions.HandleTeleport(bodyElem),
+                        ("POST", "/player/inventory/manage") => InventoryManager.HandleManageInventory(bodyElem),
                         ("POST", "/world/control") => PlayerAndWorldActions.HandleWorldControl(bodyElem),
+                        ("POST", "/ai/act") => AiGameplay.HandleAct(bodyElem),
+                        ("POST", "/ai/sequence") => AiGameplay.HandleSequence(bodyElem),
+                        ("POST", "/ai/navigate") => AiGameplay.HandleNavigate(bodyElem),
+                        ("POST", "/ai/craft") => CraftingActions.HandleCraft(bodyElem),
                         _ => new ApiResult(404, new { error = $"Not found: {method} {path}" }),
                     };
                 }, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+
+                // Non-blocking background wait + re-observation for /ai/act, /ai/sequence, and /ai/navigate
+                if (result.StatusCode == 200 && (path == "/ai/act" || path == "/ai/sequence" || path == "/ai/navigate") && (waitMs > 0 || observeAfter))
+                {
+                    if (waitMs > 0)
+                        await Task.Delay(waitMs).ConfigureAwait(false);
+
+                    object? obs = await BridgeSystem.RunOnMainThreadAsync(
+                        () => AiPerception.BuildObservationData(45, 27, 50),
+                        TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+                    result = new ApiResult(200, new { action = result.Body, observation = obs });
+                }
             }
             catch (TimeoutException)
             {
@@ -321,6 +370,12 @@ public sealed class BridgeServer : IDisposable
         ms.Position = 0;
         return JsonDocument.Parse(ms);
     }
+
+    private static int ParseQueryInt(string? val, int fallback) =>
+        !string.IsNullOrEmpty(val) && int.TryParse(val, out int parsed) ? parsed : fallback;
+
+    private static int? ParseQueryOptInt(string? val) =>
+        !string.IsNullOrEmpty(val) && int.TryParse(val, out int parsed) ? parsed : null;
 
     private static async Task WriteJsonAsync(HttpListenerResponse response, int statusCode, object body)
     {

@@ -44,6 +44,19 @@ All Phase 2 endpoints protect chests/dressers/tile entities by default and snaps
 | `POST` | `/player/teleport` | Teleport to `spawn`, `dungeon`, `underworld`, `left_ocean`, `right_ocean`, or tile `(x, y)` (zero fall damage) |
 | `POST` | `/world/control` | Set time/day/night, rain, blood moon, eclipse, heal player (clearing debuffs only), clear enemies, or spawn NPCs/bosses |
 
+### v0.4.0 — Real-Time AI Gameplay Engine
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/ai/observe` | Single compact AI state snapshot: player physics/stats, held item, hotbar, equipped (incl. modded accessory slots), buffs, enemies, projectiles, loot, town NPCs, chests, crafting stations, autopilot state, and ASCII tactical map |
+| `GET` | `/ai/map` | Downsampled full-world or zoomed-region ASCII map with landmarks (`P`, `S`, `X`, `B`, `T`) and optional fog-of-war |
+| `GET` | `/ai/skills` | Lists built-in skills (`quick_heal`, `quick_buff`, `dash_left`, `set_bonus`, etc.) plus all registered modded & vanilla keybinds |
+| `POST` | `/ai/act` | Persistent 60-FPS control (move, jump, fly, drop, dash, virtual aim w/ velocity lead, attack, alt-attack, mine, interact, skills, modded keybinds, auto-dodge, auto-heal) with optional background `waitMs` + `observeAfter` |
+| `POST` | `/ai/sequence` | Timed 60-FPS action choreography/macro timeline (`steps` with `atMs`, optional `ifHpBelow`, `loop`, `loopCount`, `totalDurationMs`) executing seamlessly between LLM turns |
+| `POST` | `/ai/navigate` | Autonomous 60-FPS goals (`to_tile`, `to_npc`, `to_item`, `kite_boss`, `explore`, `stop`) with optional `waitMs` + `observeAfter` |
+| `POST` | `/player/inventory/manage` | Unified inventory, equipment & chest manager (`select_slot`, `move`, `equip` incl. modded accessory slots, `unequip`, `switch_loadout`, `use_item`, `quick_stack`, `trash`, `open_chest`, `close_chest`, `read_chest`, `loot_all`, `deposit_all`) |
+| `GET` | `/ai/recipes` | List vanilla & modded recipes using live nearby crafting stations, liquids, and inventory (`query`, `craftableOnly`, `limit`) |
+| `POST` | `/ai/craft` | Craft any vanilla or modded recipe live in-game with real ingredient consumption |
+
 ## Sync & Build
 
 1. Sync this repository into your tModLoader `ModSources` directory:

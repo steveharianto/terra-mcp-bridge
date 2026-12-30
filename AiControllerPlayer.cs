@@ -1,0 +1,887 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Text.Json;
+using Microsoft.Xna.Framework;
+using Terraria;
+using Terraria.GameInput;
+using Terraria.ID;
+using Terraria.ModLoader;
+
+namespace TerraMcpBridge;
+
+public sealed class SequenceStep
+{
+    public int AtMs { get; init; }
+    public JsonElement Payload { get; init; }
+}
+
+public sealed class AimSpec
+{
+    public string Mode { get; set; } = "none"; // none | npc | nearest_enemy | nearest_boss | tile | world | velocity
+    public int? NpcIndex { get; set; }
+    public int? TileX { get; set; }
+    public int? TileY { get; set; }
+    public bool LeadVelocity { get; set; } = true;
+}
+
+public sealed class AiControlState
+{
+    public bool Active { get; set; }
+    public long ExpiresAtMs { get; set; } // 0 = persistent until stopped
+    public string Move { get; set; } = "none"; // none | left | right | stop | toward_target | away_from_target | orbit_target
+    public float PreferredRangeTiles { get; set; } = 18f;
+    public int OrbitDir { get; set; } = 1;
+    public long NextOrbitFlipMs { get; set; }
+
+    public bool Jump { get; set; }
+    public bool Fly { get; set; }
+    public bool DropDown { get; set; }
+    public bool Attack { get; set; }
+    public bool AltAttack { get; set; }
+    public bool UseTileOnce { get; set; }
+    public int? InteractTileX { get; set; }
+    public int? InteractTileY { get; set; }
+
+    public bool AutoDodge { get; set; }
+    public bool AutoHeal { get; set; }
+    public float HealThreshold { get; set; } = 0.55f;
+
+    public AimSpec Aim { get; set; } = new();
+
+    // Navigation autopilot
+    public string NavMode { get; set; } = "none"; // none | to_tile | to_npc | to_item | kite_boss | explore
+    public int NavTargetX { get; set; }
+    public int NavTargetY { get; set; }
+    public int? NavNpcIndex { get; set; }
+    public int? NavItemIndex { get; set; }
+    public float NavArrivalRadius { get; set; } = 2.5f;
+    public int NavExploreDir { get; set; } = 1;
+    public bool NavAutoAttack { get; set; }
+    public string LastNavResult { get; set; } = string.Empty;
+
+    // One-shot tick pulses
+    public int UseItemPulseTicks { get; set; }
+    public int DashTicksRemaining { get; set; }
+    public int DashDirection { get; set; } // -1 left, +1 right, 0 set_bonus
+    public int GrapplePulseTicks { get; set; }
+    public int AutoDodgeJumpTicks { get; set; }
+    public Queue<string> PendingKeybinds { get; } = new();
+    public string? ActiveKeybind { get; set; }
+    public int ActiveKeybindTicks { get; set; }
+
+    // Timed action sequence (60-FPS choreography)
+    public List<SequenceStep> SequenceSteps { get; } = new();
+    public int SequenceIndex { get; set; }
+    public long SequenceStartMs { get; set; }
+    public int SequenceLengthMs { get; set; }
+    public bool SequenceLoop { get; set; }
+    public int SequenceLoopsRemaining { get; set; }
+    public string SequenceStatus { get; set; } = string.Empty;
+
+    public void ClearSequence()
+    {
+        SequenceSteps.Clear();
+        SequenceIndex = 0;
+        SequenceStartMs = 0;
+        SequenceLengthMs = 0;
+        SequenceLoop = false;
+        SequenceLoopsRemaining = 0;
+    }
+
+    public void Reset()
+    {
+        Active = false;
+        ExpiresAtMs = 0;
+        Move = "none";
+        Jump = false;
+        Fly = false;
+        DropDown = false;
+        Attack = false;
+        AltAttack = false;
+        UseTileOnce = false;
+        InteractTileX = null;
+        InteractTileY = null;
+        AutoDodge = false;
+        AutoHeal = false;
+        Aim = new AimSpec();
+        NavMode = "none";
+        NavNpcIndex = null;
+        NavItemIndex = null;
+        NavAutoAttack = false;
+        UseItemPulseTicks = 0;
+        DashTicksRemaining = 0;
+        GrapplePulseTicks = 0;
+        AutoDodgeJumpTicks = 0;
+        PendingKeybinds.Clear();
+        ActiveKeybind = null;
+        ActiveKeybindTicks = 0;
+        ClearSequence();
+    }
+
+    public object DescribeStatus()
+    {
+        long now = Environment.TickCount64;
+        long remaining = ExpiresAtMs > 0 ? Math.Max(0, ExpiresAtMs - now) : -1;
+        return new
+        {
+            active = Active || NavMode != "none" || SequenceSteps.Count > 0,
+            move = Move,
+            navMode = NavMode,
+            navTargetX = NavTargetX,
+            navTargetY = NavTargetY,
+            navNpcIndex = NavNpcIndex,
+            lastNavResult = LastNavResult,
+            sequenceActive = SequenceSteps.Count > 0,
+            sequenceStep = SequenceIndex,
+            sequenceTotalSteps = SequenceSteps.Count,
+            sequenceStatus = SequenceStatus,
+            attack = Attack,
+            altAttack = AltAttack,
+            jump = Jump,
+            fly = Fly,
+            autoDodge = AutoDodge,
+            autoHeal = AutoHeal,
+            healThreshold = HealThreshold,
+            aimMode = Aim.Mode,
+            remainingMs = remaining,
+        };
+    }
+}
+
+public class AiControllerPlayer : ModPlayer
+{
+    public static AiControlState State { get; } = new();
+
+    public static void ResetGlobal() => State.Reset();
+
+    public static void QueueDash(int direction) // -1 = left, +1 = right, 0 = armor set bonus
+    {
+        State.DashDirection = direction;
+        State.DashTicksRemaining = 4;
+        State.Active = true;
+    }
+
+    public static void QueueKeybind(string keybindName)
+    {
+        State.PendingKeybinds.Enqueue(keybindName);
+        State.Active = true;
+    }
+
+    public static void QueueUseItemOnce()
+    {
+        State.UseItemPulseTicks = 2;
+        State.Active = true;
+    }
+
+    public static void QueueGrappleOnce()
+    {
+        State.GrapplePulseTicks = 2;
+        State.Active = true;
+    }
+
+    public override void SetControls()
+    {
+        if (Main.dedServ || Main.gameMenu || Player.whoAmI != Main.myPlayer || Player.dead)
+            return;
+
+        long now = Environment.TickCount64;
+
+        // 0. Advance active timed sequence before expiration check
+        if (State.SequenceSteps.Count > 0)
+        {
+            long elapsed = now - State.SequenceStartMs;
+            while (State.SequenceIndex < State.SequenceSteps.Count &&
+                   State.SequenceSteps[State.SequenceIndex].AtMs <= elapsed)
+            {
+                SequenceStep step = State.SequenceSteps[State.SequenceIndex++];
+                AiGameplay.ApplyStepFields(Player, State, step.Payload);
+            }
+
+            if (State.SequenceIndex >= State.SequenceSteps.Count && elapsed >= State.SequenceLengthMs)
+            {
+                if (State.SequenceLoop && State.SequenceLoopsRemaining != 0)
+                {
+                    if (State.SequenceLoopsRemaining > 0)
+                        State.SequenceLoopsRemaining--;
+                    State.SequenceIndex = 0;
+                    State.SequenceStartMs = now;
+                    State.SequenceStatus = "looping";
+                }
+                else
+                {
+                    State.ClearSequence();
+                    State.SequenceStatus = "completed";
+                    if (State.ExpiresAtMs == 0)
+                    {
+                        // Keep Active true only if ongoing flags remain
+                        State.Active = State.Move != "none" && State.Move != "stop" ||
+                                       State.Attack || State.AltAttack || State.Jump || State.Fly ||
+                                       State.AutoDodge || State.AutoHeal || State.NavMode != "none";
+                    }
+                }
+            }
+        }
+
+        if (State.SequenceSteps.Count == 0 &&
+            State.ExpiresAtMs > 0 && now >= State.ExpiresAtMs && State.NavMode == "none" &&
+            State.DashTicksRemaining <= 0 && State.ActiveKeybindTicks <= 0 &&
+            State.PendingKeybinds.Count == 0 && State.UseItemPulseTicks <= 0 && State.GrapplePulseTicks <= 0)
+        {
+            State.Reset();
+            return;
+        }
+        if (State.SequenceSteps.Count == 0 && State.ExpiresAtMs > 0 && now >= State.ExpiresAtMs && State.NavMode != "none")
+        {
+            State.LastNavResult = "expired";
+            State.Reset();
+            return;
+        }
+
+        if (!State.Active && State.NavMode == "none")
+            return;
+
+        // 1. Auto-heal reflex
+        if (State.AutoHeal && Player.statLifeMax2 > 0)
+        {
+            float hpRatio = (float)Player.statLife / Player.statLifeMax2;
+            if (hpRatio <= State.HealThreshold && !Player.HasBuff(BuffID.PotionSickness))
+            {
+                Player.QuickHeal();
+            }
+        }
+
+        // 2. Active keybind pulse (modded skills: Rage, Adrenaline, Relocator, etc.)
+        ProcessKeybindPulses();
+
+        // 3. Double-tap dash / armor set bonus pulse
+        if (State.DashTicksRemaining > 0)
+        {
+            ApplyDoubleTapPulse();
+            State.DashTicksRemaining--;
+        }
+
+        // 4. Resolve aim target first so movement/dodge/grapple can reference it
+        Vector2? targetPos = ResolveTargetPosition(out Vector2 targetVel);
+
+        // 5. Autonomous navigation goal (overrides move/jump/fly/attack when active)
+        bool navMoveLeft = false;
+        bool navMoveRight = false;
+        bool navJump = false;
+        bool navDrop = false;
+        bool navAttack = false;
+        if (State.NavMode != "none")
+        {
+            RunNavigation(now, ref targetPos, ref targetVel, out navMoveLeft, out navMoveRight, out navJump, out navDrop, out navAttack);
+        }
+        else
+        {
+            ApplyManualMove(targetPos, out navMoveLeft, out navMoveRight, out navJump, out navDrop);
+        }
+
+        // 6. Auto-dodge reflex (projectile + contact enemy vector evasion)
+        if (State.AutoDodge)
+        {
+            ApplyAutoDodge(ref navMoveLeft, ref navMoveRight, ref navJump, ref navDrop);
+        }
+
+        // Apply movement controls
+        if (navMoveLeft) Player.controlLeft = true;
+        if (navMoveRight) Player.controlRight = true;
+        if (navJump || State.Jump || State.Fly || State.AutoDodgeJumpTicks > 0)
+        {
+            Player.controlJump = true;
+            if (State.Fly || State.AutoDodgeJumpTicks > 0 || (navJump && Player.velocity.Y >= 0f))
+                Player.releaseJump = false;
+            if (State.AutoDodgeJumpTicks > 0)
+                State.AutoDodgeJumpTicks--;
+        }
+        if (navDrop || State.DropDown)
+        {
+            Player.controlDown = true;
+            Player.controlDownHold = true;
+        }
+
+        // 7. Virtual aim (does not hijack OS cursor)
+        if (targetPos.HasValue)
+        {
+            Vector2 aimWorld = targetPos.Value;
+            if (State.Aim.LeadVelocity && Player.HeldItem != null && Player.HeldItem.shoot > 0 && Player.HeldItem.shootSpeed > 1f)
+            {
+                float dist = Vector2.Distance(Player.Center, aimWorld);
+                float travelSec = Math.Clamp(dist / (Player.HeldItem.shootSpeed * 60f), 0f, 1.2f);
+                aimWorld += targetVel * (travelSec * 60f * 0.75f);
+            }
+            ApplyVirtualAim(aimWorld);
+        }
+
+        // 8. Tile interaction pulse (chests, doors, NPCs, crafting stations)
+        if (State.UseTileOnce && State.InteractTileX.HasValue && State.InteractTileY.HasValue)
+        {
+            int tx = State.InteractTileX.Value;
+            int ty = State.InteractTileY.Value;
+            ApplyVirtualAim(new Vector2(tx * 16f + 8f, ty * 16f + 8f));
+            Player.tileTargetX = tx;
+            Player.tileTargetY = ty;
+            Player.controlUseTile = true;
+            Player.TileInteractionsCheck(tx, ty);
+            State.UseTileOnce = false;
+        }
+
+        // 9. Grapple pulse
+        if (State.GrapplePulseTicks > 0)
+        {
+            Player.controlHook = true;
+            Player.releaseHook = true;
+            if (State.GrapplePulseTicks == 2)
+                Player.QuickGrapple();
+            State.GrapplePulseTicks--;
+        }
+
+        // 10. Attack / Alt-attack / Mining / One-shot item use
+        bool wantUse = State.Attack || navAttack || State.UseItemPulseTicks > 0;
+        if (State.AltAttack)
+        {
+            Player.altFunctionUse = 2;
+            wantUse = true;
+        }
+
+        if (wantUse)
+        {
+            if (Player.itemAnimation == 0 && Player.HeldItem != null && !Player.HeldItem.autoReuse)
+            {
+                Player.releaseUseItem = true;
+            }
+            Player.controlUseItem = true;
+            if (State.UseItemPulseTicks > 0)
+                State.UseItemPulseTicks--;
+        }
+    }
+
+    private void ProcessKeybindPulses()
+    {
+        if (State.ActiveKeybind == null && State.PendingKeybinds.Count > 0)
+        {
+            State.ActiveKeybind = State.PendingKeybinds.Dequeue();
+            State.ActiveKeybindTicks = 3;
+        }
+
+        if (State.ActiveKeybind != null && State.ActiveKeybindTicks > 0)
+        {
+            string key = State.ActiveKeybind;
+            if (PlayerInput.Triggers.Current.KeyStatus.ContainsKey(key))
+            {
+                PlayerInput.Triggers.Current.KeyStatus[key] = true;
+                if (State.ActiveKeybindTicks == 3)
+                    PlayerInput.Triggers.JustPressed.KeyStatus[key] = true;
+            }
+            State.ActiveKeybindTicks--;
+            if (State.ActiveKeybindTicks <= 0)
+            {
+                if (PlayerInput.Triggers.Current.KeyStatus.ContainsKey(key))
+                    PlayerInput.Triggers.JustReleased.KeyStatus[key] = true;
+                State.ActiveKeybind = null;
+            }
+        }
+    }
+
+    private void ApplyDoubleTapPulse()
+    {
+        // Double-tap cardinal timers: 0 = down, 1 = up, 2 = right, 3 = left
+        int dirIdx = State.DashDirection switch
+        {
+            1 => 2,
+            -1 => 3,
+            _ => Main.ReversedUpDownArmorSetBonuses ? 1 : 0,
+        };
+
+        if (State.DashTicksRemaining == 4)
+        {
+            Player.doubleTapCardinalTimer[dirIdx] = 12;
+            if (dirIdx == 2) Player.controlRight = true;
+            else if (dirIdx == 3) Player.controlLeft = true;
+            else if (dirIdx == 0) Player.controlDown = true;
+            else Player.controlUp = true;
+        }
+        else if (State.DashTicksRemaining == 3)
+        {
+            if (dirIdx == 2) Player.releaseRight = true;
+            else if (dirIdx == 3) Player.releaseLeft = true;
+            else if (dirIdx == 0) Player.releaseDown = true;
+            else Player.releaseUp = true;
+        }
+        else if (State.DashTicksRemaining == 2)
+        {
+            Player.doubleTapCardinalTimer[dirIdx] = 10;
+            if (dirIdx == 2) { Player.controlRight = true; Player.releaseRight = true; }
+            else if (dirIdx == 3) { Player.controlLeft = true; Player.releaseLeft = true; }
+            else if (dirIdx == 0) { Player.controlDown = true; Player.releaseDown = true; }
+            else { Player.controlUp = true; Player.releaseUp = true; }
+        }
+    }
+
+    private Vector2? ResolveTargetPosition(out Vector2 targetVel)
+    {
+        targetVel = Vector2.Zero;
+        AimSpec aim = State.Aim;
+        switch (aim.Mode)
+        {
+            case "tile":
+                if (aim.TileX.HasValue && aim.TileY.HasValue)
+                    return new Vector2(aim.TileX.Value * 16f + 8f, aim.TileY.Value * 16f + 8f);
+                break;
+
+            case "npc":
+                if (aim.NpcIndex.HasValue && aim.NpcIndex.Value >= 0 && aim.NpcIndex.Value < Main.maxNPCs)
+                {
+                    NPC n = Main.npc[aim.NpcIndex.Value];
+                    if (n.active)
+                    {
+                        targetVel = n.velocity;
+                        return n.Center;
+                    }
+                }
+                break;
+
+            case "nearest_boss":
+                NPC? boss = FindBestEnemy(bossOnly: true, maxDistPixels: 4000f);
+                if (boss != null)
+                {
+                    targetVel = boss.velocity;
+                    return boss.Center;
+                }
+                break;
+
+            case "nearest_enemy":
+                NPC? enemy = FindBestEnemy(bossOnly: false, maxDistPixels: 1600f);
+                if (enemy != null)
+                {
+                    targetVel = enemy.velocity;
+                    return enemy.Center;
+                }
+                break;
+        }
+        return null;
+    }
+
+    private void ApplyManualMove(Vector2? targetPos, out bool left, out bool right, out bool jump, out bool drop)
+    {
+        left = false;
+        right = false;
+        jump = false;
+        drop = false;
+
+        switch (State.Move)
+        {
+            case "left":
+                left = true;
+                break;
+            case "right":
+                right = true;
+                break;
+            case "toward_target":
+                if (targetPos.HasValue)
+                {
+                    float dx = targetPos.Value.X - Player.Center.X;
+                    float dy = targetPos.Value.Y - Player.Center.Y;
+                    if (dx > 24f) right = true;
+                    else if (dx < -24f) left = true;
+                    if (dy < -48f) jump = true;
+                    else if (dy > 48f) drop = true;
+                }
+                break;
+            case "away_from_target":
+                if (targetPos.HasValue)
+                {
+                    float dx = targetPos.Value.X - Player.Center.X;
+                    if (dx >= 0f) left = true;
+                    else right = true;
+                }
+                break;
+            case "orbit_target":
+                if (targetPos.HasValue)
+                {
+                    long now = Environment.TickCount64;
+                    float prefPx = State.PreferredRangeTiles * 16f;
+                    float dx = targetPos.Value.X - Player.Center.X;
+                    float dy = targetPos.Value.Y - Player.Center.Y;
+                    float absDx = Math.Abs(dx);
+                    if (absDx < prefPx * 0.65f)
+                    {
+                        if (dx >= 0f) left = true;
+                        else right = true;
+                    }
+                    else if (absDx > prefPx * 1.35f)
+                    {
+                        if (dx >= 0f) right = true;
+                        else left = true;
+                    }
+                    else
+                    {
+                        if (now >= State.NextOrbitFlipMs)
+                        {
+                            State.OrbitDir = -State.OrbitDir;
+                            State.NextOrbitFlipMs = now + 2200;
+                        }
+                        if (State.OrbitDir >= 0) right = true;
+                        else left = true;
+                    }
+                    if (dy < -96f) jump = true;
+                    else if (dy > 140f) drop = true;
+                }
+                break;
+        }
+    }
+
+    private void RunNavigation(
+        long now,
+        ref Vector2? targetPos,
+        ref Vector2 targetVel,
+        out bool left,
+        out bool right,
+        out bool jump,
+        out bool drop,
+        out bool attack)
+    {
+        left = false;
+        right = false;
+        jump = false;
+        drop = false;
+        attack = false;
+
+        Vector2 dest;
+        switch (State.NavMode)
+        {
+            case "to_tile":
+                dest = new Vector2(State.NavTargetX * 16f + 8f, State.NavTargetY * 16f + 8f);
+                if (Vector2.Distance(Player.Center, dest) <= State.NavArrivalRadius * 16f)
+                {
+                    State.LastNavResult = $"arrived({State.NavTargetX},{State.NavTargetY})";
+                    State.NavMode = "none";
+                    return;
+                }
+                SteerToward(dest, out left, out right, out jump, out drop);
+                break;
+
+            case "to_npc":
+                if (State.NavNpcIndex.HasValue && State.NavNpcIndex.Value >= 0 && State.NavNpcIndex.Value < Main.maxNPCs)
+                {
+                    NPC n = Main.npc[State.NavNpcIndex.Value];
+                    if (!n.active)
+                    {
+                        State.LastNavResult = "npc_gone";
+                        State.NavMode = "none";
+                        return;
+                    }
+                    dest = n.Center;
+                    if (Vector2.Distance(Player.Center, dest) <= State.NavArrivalRadius * 16f)
+                    {
+                        State.LastNavResult = $"reached_npc({n.FullName})";
+                        State.NavMode = "none";
+                        return;
+                    }
+                    SteerToward(dest, out left, out right, out jump, out drop);
+                }
+                break;
+
+            case "to_item":
+                int itemIdx = State.NavItemIndex ?? FindNearestDroppedItem(60f * 16f);
+                if (itemIdx < 0 || itemIdx >= Main.maxItems || !Main.item[itemIdx].active || Main.item[itemIdx].stack <= 0)
+                {
+                    State.LastNavResult = "item_collected_or_missing";
+                    State.NavMode = "none";
+                    return;
+                }
+                State.NavItemIndex = itemIdx;
+                dest = Main.item[itemIdx].Center;
+                SteerToward(dest, out left, out right, out jump, out drop);
+                break;
+
+            case "kite_boss":
+                NPC? boss = null;
+                if (State.NavNpcIndex.HasValue && State.NavNpcIndex.Value >= 0 && State.NavNpcIndex.Value < Main.maxNPCs)
+                {
+                    NPC candidate = Main.npc[State.NavNpcIndex.Value];
+                    if (candidate.active) boss = candidate;
+                }
+                boss ??= FindBestEnemy(bossOnly: true, maxDistPixels: 4500f);
+                boss ??= FindBestEnemy(bossOnly: false, maxDistPixels: 1800f);
+                if (boss == null)
+                {
+                    State.LastNavResult = "no_target_left";
+                    State.NavMode = "none";
+                    return;
+                }
+                targetPos = boss.Center;
+                targetVel = boss.velocity;
+                attack = State.NavAutoAttack;
+
+                float prefPx = State.PreferredRangeTiles * 16f;
+                float dx = boss.Center.X - Player.Center.X;
+                float dy = boss.Center.Y - Player.Center.Y;
+                float dist = Vector2.Distance(Player.Center, boss.Center);
+
+                if (dist < prefPx * 0.7f)
+                {
+                    if (dx >= 0f) left = true;
+                    else right = true;
+                }
+                else if (dist > prefPx * 1.3f)
+                {
+                    if (dx >= 0f) right = true;
+                    else left = true;
+                }
+                else
+                {
+                    if (now >= State.NextOrbitFlipMs)
+                    {
+                        State.OrbitDir = -State.OrbitDir;
+                        State.NextOrbitFlipMs = now + 2000;
+                    }
+                    if (State.OrbitDir >= 0) right = true;
+                    else left = true;
+                }
+
+                // Vertical spacing: jump/fly to stay near boss altitude or recover wing height
+                if (dy < -96f || (dist < 140f && Math.Abs(dy) < 64f && Player.wingTime > 0f))
+                    jump = true;
+                else if (dy > 160f)
+                    drop = true;
+
+                // Keep clearing obstacles in the moving direction
+                int moveDir = right ? 1 : (left ? -1 : 0);
+                if (moveDir != 0 && HasObstacleAhead(moveDir))
+                    jump = true;
+                break;
+
+            case "explore":
+                if (State.NavExploreDir >= 0) right = true;
+                else left = true;
+                if (HasObstacleAhead(State.NavExploreDir))
+                    jump = true;
+                if (HasLavaAhead(State.NavExploreDir))
+                {
+                    jump = true;
+                    State.NavExploreDir = -State.NavExploreDir;
+                }
+                break;
+        }
+    }
+
+    private void SteerToward(Vector2 dest, out bool left, out bool right, out bool jump, out bool drop)
+    {
+        left = false;
+        right = false;
+        jump = false;
+        drop = false;
+
+        float dx = dest.X - Player.Center.X;
+        float dy = dest.Y - Player.Center.Y;
+        if (dx > 16f) right = true;
+        else if (dx < -16f) left = true;
+
+        int dir = right ? 1 : (left ? -1 : 0);
+        if (dy < -32f || (dir != 0 && HasObstacleAhead(dir)))
+            jump = true;
+        if (dy > 48f && Math.Abs(dx) < 160f)
+            drop = true;
+    }
+
+    private void ApplyAutoDodge(ref bool left, ref bool right, ref bool jump, ref bool drop)
+    {
+        Vector2 evade = Vector2.Zero;
+        float nearestThreat = float.MaxValue;
+        bool shouldJumpOver = false;
+
+        // Threat 1: hostile projectiles heading near the player
+        for (int i = 0; i < Main.maxProjectiles; i++)
+        {
+            Projectile proj = Main.projectile[i];
+            if (!proj.active || !proj.hostile || proj.damage <= 0)
+                continue;
+
+            Vector2 toPlayer = Player.Center - proj.Center;
+            float dist = toPlayer.Length();
+            if (dist > 280f || dist < 1f)
+                continue;
+
+            // Check if approaching
+            float approach = Vector2.Dot(proj.velocity, toPlayer);
+            if (approach <= 0f && dist > 90f)
+                continue;
+
+            // Horizontal projectile near player height? Actively jump over it!
+            if (dist < 240f && Math.Abs(toPlayer.Y) < 96f && Math.Abs(proj.velocity.X) > Math.Abs(proj.velocity.Y) * 1.25f)
+            {
+                shouldJumpOver = true;
+            }
+
+            float weight = 1f / Math.Max(24f, dist);
+            // Push perpendicular to velocity when fast, otherwise radially away
+            Vector2 away = proj.velocity.LengthSquared() > 4f
+                ? (new Vector2(-proj.velocity.Y, proj.velocity.X))
+                : toPlayer;
+            if (Vector2.Dot(away, toPlayer) < 0f)
+                away = -away;
+            away.Normalize();
+            evade += away * (weight * 2.2f);
+            if (dist < nearestThreat) nearestThreat = dist;
+        }
+
+        // Threat 2: close contact enemies
+        for (int i = 0; i < Main.maxNPCs; i++)
+        {
+            NPC npc = Main.npc[i];
+            if (!npc.active || npc.friendly || npc.townNPC || npc.damage <= 0)
+                continue;
+
+            Vector2 toPlayer = Player.Center - npc.Center;
+            float dist = toPlayer.Length();
+            float dangerRadius = Math.Max(npc.width, npc.height) * 0.7f + 130f;
+            if (dist > dangerRadius || dist < 1f)
+                continue;
+
+            // Close enemy/boss rushing horizontally near player height? Jump over it!
+            if (dist < dangerRadius * 0.9f && Math.Abs(toPlayer.Y) < 88f && (Player.velocity.Y == 0f || Player.wingTime > 0f))
+            {
+                shouldJumpOver = true;
+            }
+
+            toPlayer.Normalize();
+            evade += toPlayer * (1.8f / Math.Max(24f, dist));
+            if (dist < nearestThreat) nearestThreat = dist;
+        }
+
+        if (evade.LengthSquared() > 0.0001f || shouldJumpOver)
+        {
+            if (evade.X > 0.015f) { right = true; left = false; }
+            else if (evade.X < -0.015f) { left = true; right = false; }
+
+            if (shouldJumpOver || evade.Y < -0.012f)
+            {
+                jump = true;
+                drop = false;
+                if (State.AutoDodgeJumpTicks <= 0 && (Player.velocity.Y == 0f || Player.wingTime > 0f))
+                {
+                    State.AutoDodgeJumpTicks = shouldJumpOver ? 14 : 10;
+                }
+            }
+            else if (evade.Y > 0.02f)
+            {
+                drop = true;
+            }
+
+            // Trigger shield/accessory dash if an imminent hit is very close
+            if (nearestThreat < 105f && State.DashTicksRemaining <= 0 && Player.dashDelay == 0 && Math.Abs(evade.X) > 0.01f)
+            {
+                State.DashDirection = evade.X >= 0f ? 1 : -1;
+                State.DashTicksRemaining = 4;
+            }
+        }
+    }
+
+    private void ApplyVirtualAim(Vector2 worldPos)
+    {
+        bool isTileAim = State.Aim.Mode == "tile" || State.UseTileOnce;
+        Vector2 screen;
+        int margin;
+        if (isTileAim)
+        {
+            screen = worldPos - Main.screenPosition;
+            margin = 16;
+        }
+        else
+        {
+            // Keep combat cursor projected along the aim ray at a comfortable viewport radius
+            // so attacks never fail to register against screen edges, hotbar, or minimap.
+            Vector2 delta = worldPos - Player.Center;
+            float dist = delta.Length();
+            if (dist > 1f)
+            {
+                float targetRadius = Math.Clamp(dist, 120f, 280f);
+                worldPos = Player.Center + delta * (targetRadius / dist);
+            }
+            screen = worldPos - Main.screenPosition;
+            margin = Math.Min(96, Math.Min(Main.screenWidth, Main.screenHeight) / 6);
+        }
+
+        int maxW = Math.Max(margin + 1, Main.screenWidth - margin);
+        int maxH = Math.Max(margin + 1, Main.screenHeight - margin);
+        int sx = Math.Clamp((int)screen.X, margin, maxW);
+        int sy = Math.Clamp((int)screen.Y, margin, maxH);
+        Main.mouseX = sx;
+        Main.mouseY = sy;
+        PlayerInput.MouseX = sx;
+        PlayerInput.MouseY = sy;
+        Player.tileTargetX = Math.Clamp((int)(worldPos.X / 16f), 0, Main.maxTilesX - 1);
+        Player.tileTargetY = Math.Clamp((int)(worldPos.Y / 16f), 0, Main.maxTilesY - 1);
+        Player.direction = worldPos.X >= Player.Center.X ? 1 : -1;
+    }
+
+    private bool HasObstacleAhead(int dir)
+    {
+        int tx = (int)(Player.Center.X / 16f) + dir * 2;
+        int tyFeet = (int)(Player.Bottom.Y / 16f) - 1;
+        int tyBody = tyFeet - 1;
+        if (tx < 1 || tx >= Main.maxTilesX - 1 || tyBody < 1 || tyFeet >= Main.maxTilesY - 1)
+            return false;
+
+        Tile t1 = Main.tile[tx, tyFeet];
+        Tile t2 = Main.tile[tx, tyBody];
+        return (t1.HasTile && Main.tileSolid[t1.TileType] && !Main.tileSolidTop[t1.TileType]) ||
+               (t2.HasTile && Main.tileSolid[t2.TileType] && !Main.tileSolidTop[t2.TileType]);
+    }
+
+    private bool HasLavaAhead(int dir)
+    {
+        int tx = (int)(Player.Center.X / 16f) + dir * 3;
+        int ty = (int)(Player.Bottom.Y / 16f) + 1;
+        if (tx < 1 || tx >= Main.maxTilesX - 1 || ty < 1 || ty >= Main.maxTilesY - 2)
+            return false;
+
+        Tile t = Main.tile[tx, ty];
+        Tile tBelow = Main.tile[tx, ty + 1];
+        return (t.LiquidAmount > 0 && t.LiquidType == LiquidID.Lava) ||
+               (tBelow.LiquidAmount > 0 && tBelow.LiquidType == LiquidID.Lava);
+    }
+
+    private NPC? FindBestEnemy(bool bossOnly, float maxDistPixels)
+    {
+        NPC? best = null;
+        float bestDist = maxDistPixels;
+        for (int i = 0; i < Main.maxNPCs; i++)
+        {
+            NPC n = Main.npc[i];
+            if (!n.active || n.friendly || n.townNPC || n.lifeMax <= 5 || n.immortal)
+                continue;
+            if (bossOnly && !n.boss)
+                continue;
+            float d = Vector2.Distance(Player.Center, n.Center);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                best = n;
+            }
+        }
+        return best;
+    }
+
+    private int FindNearestDroppedItem(float maxDistPixels)
+    {
+        int bestIdx = -1;
+        float bestDist = maxDistPixels;
+        for (int i = 0; i < Main.maxItems; i++)
+        {
+            Item it = Main.item[i];
+            if (!it.active || it.stack <= 0)
+                continue;
+            float d = Vector2.Distance(Player.Center, it.Center);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+}

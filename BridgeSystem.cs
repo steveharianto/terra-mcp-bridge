@@ -81,6 +81,7 @@ public class BridgeSystem : ModSystem
 
     private static void StopServer()
     {
+        AiControllerPlayer.ResetGlobal();
         _server?.Stop();
         _server = null;
         UndoStack.Clear();
