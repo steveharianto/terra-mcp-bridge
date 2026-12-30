@@ -66,6 +66,7 @@ public sealed class AiControlState
     public int DashDirection { get; set; } // -1 left, +1 right, 0 set_bonus
     public int GrapplePulseTicks { get; set; }
     public int AutoDodgeJumpTicks { get; set; }
+    public bool WasJumpHeld { get; set; }
     public Queue<string> PendingKeybinds { get; } = new();
     public string? ActiveKeybind { get; set; }
     public int ActiveKeybindTicks { get; set; }
@@ -113,6 +114,7 @@ public sealed class AiControlState
         DashTicksRemaining = 0;
         GrapplePulseTicks = 0;
         AutoDodgeJumpTicks = 0;
+        WasJumpHeld = false;
         PendingKeybinds.Clear();
         ActiveKeybind = null;
         ActiveKeybindTicks = 0;
@@ -279,8 +281,8 @@ public class AiControllerPlayer : ModPlayer
             ApplyManualMove(targetPos, out navMoveLeft, out navMoveRight, out navJump, out navDrop);
         }
 
-        // 6. Auto-dodge reflex (projectile + contact enemy vector evasion)
-        if (State.AutoDodge)
+        // 6. Auto-dodge reflex (also active by default during kite_boss)
+        if (State.AutoDodge || State.NavMode == "kite_boss")
         {
             ApplyAutoDodge(ref navMoveLeft, ref navMoveRight, ref navJump, ref navDrop);
         }
@@ -288,13 +290,30 @@ public class AiControllerPlayer : ModPlayer
         // Apply movement controls
         if (navMoveLeft) Player.controlLeft = true;
         if (navMoveRight) Player.controlRight = true;
-        if (navJump || State.Jump || State.Fly || State.AutoDodgeJumpTicks > 0)
+
+        bool wantsJump = navJump || State.Jump || State.Fly || State.AutoDodgeJumpTicks > 0;
+        bool grounded = IsGroundedOrOnPlatform();
+        if (wantsJump)
         {
-            Player.controlJump = true;
-            if (State.Fly || State.AutoDodgeJumpTicks > 0 || (navJump && Player.velocity.Y >= 0f))
+            // Terraria requires a 1-tick release edge to re-trigger a jump after landing.
+            if (grounded && State.WasJumpHeld && !State.Fly)
+            {
+                Player.controlJump = false;
+                Player.releaseJump = true;
+                State.WasJumpHeld = false;
+            }
+            else
+            {
+                Player.controlJump = true;
                 Player.releaseJump = false;
+                State.WasJumpHeld = true;
+            }
             if (State.AutoDodgeJumpTicks > 0)
                 State.AutoDodgeJumpTicks--;
+        }
+        else
+        {
+            State.WasJumpHeld = false;
         }
         if (navDrop || State.DropDown)
         {
@@ -642,10 +661,14 @@ public class AiControllerPlayer : ModPlayer
                     else left = true;
                 }
 
-                // Vertical spacing: jump/fly to stay near boss altitude or recover wing height
-                if (dy < -96f || (dist < 140f && Math.Abs(dy) < 64f && Player.wingTime > 0f))
+                // Vertical spacing: jump/fly to stay near boss altitude, hop over horizontal approaches, or recover wing height
+                bool bossApproachingHoriz =
+                    Math.Abs(dy) < 110f &&
+                    dist < 260f &&
+                    ((dx > 0f && boss.velocity.X < -2.2f) || (dx < 0f && boss.velocity.X > 2.2f));
+                if (dy < -72f || bossApproachingHoriz || (dist < 180f && Math.Abs(dy) < 72f && (Player.wingTime > 0f || IsGroundedOrOnPlatform())))
                     jump = true;
-                else if (dy > 160f)
+                else if (dy > 140f)
                     drop = true;
 
                 // Keep clearing obstacles in the moving direction
@@ -687,96 +710,219 @@ public class AiControllerPlayer : ModPlayer
             drop = true;
     }
 
+    private bool IsGroundedOrOnPlatform()
+    {
+        if (Math.Abs(Player.velocity.Y) < 0.08f)
+            return true;
+
+        int leftX = Math.Clamp((int)(Player.position.X / 16f), 0, Main.maxTilesX - 1);
+        int rightX = Math.Clamp((int)((Player.position.X + Player.width - 1f) / 16f), 0, Main.maxTilesX - 1);
+        int footY = Math.Clamp((int)((Player.position.Y + Player.height + 2f) / 16f), 0, Main.maxTilesY - 1);
+
+        for (int tx = leftX; tx <= rightX; tx++)
+        {
+            Tile t = Main.tile[tx, footY];
+            if (t.HasUnactuatedTile && (Main.tileSolid[t.TileType] || Main.tileSolidTop[t.TileType]))
+                return true;
+        }
+        return false;
+    }
+
+    private readonly struct ThreatVector
+    {
+        public readonly Vector2 Pos;
+        public readonly Vector2 Vel;
+        public readonly float Radius;
+        public readonly float Weight;
+        public readonly bool IsProjectile;
+
+        public ThreatVector(Vector2 pos, Vector2 vel, float radius, float weight, bool isProjectile)
+        {
+            Pos = pos;
+            Vel = vel;
+            Radius = radius;
+            Weight = weight;
+            IsProjectile = isProjectile;
+        }
+    }
+
+    private static float ClosestApproachDanger(Vector2 playerPos, Vector2 playerVel, in ThreatVector t, float horizonTicks, out float minDist, out float hitTime)
+    {
+        Vector2 relPos = playerPos - t.Pos;
+        Vector2 relVel = playerVel - t.Vel;
+        float relSpeedSq = relVel.LengthSquared();
+
+        if (relSpeedSq > 0.001f)
+            hitTime = Math.Clamp(-Vector2.Dot(relPos, relVel) / relSpeedSq, 0f, horizonTicks);
+        else
+            hitTime = 0f;
+
+        Vector2 closest = relPos + relVel * hitTime;
+        minDist = closest.Length();
+
+        if (minDist >= t.Radius)
+            return 0f;
+
+        float penetration = (t.Radius - minDist) / Math.Max(1f, t.Radius);
+        float urgency = 1f - (hitTime / Math.Max(1f, horizonTicks)) * 0.55f;
+        return penetration * penetration * t.Weight * urgency;
+    }
+
     private void ApplyAutoDodge(ref bool left, ref bool right, ref bool jump, ref bool drop)
     {
-        Vector2 evade = Vector2.Zero;
-        float nearestThreat = float.MaxValue;
-        bool shouldJumpOver = false;
+        const float ProjScanRadius = 520f;
+        const float HorizonTicks = 42f; // ~0.70s lookahead at 60 FPS
 
-        // Threat 1: hostile projectiles heading near the player
+        var threats = new List<ThreatVector>(24);
+        float nearestImminentDist = float.MaxValue;
+        float nearestImminentTti = float.MaxValue;
+        Vector2 nearestRelX = Vector2.Zero;
+        bool shouldJumpOver = false;
+        bool grounded = IsGroundedOrOnPlatform();
+        bool canJump = grounded || Player.wingTime > 0f;
+
+        // Threat 1: hostile projectiles heading near the player (trajectory / closest-point-of-approach)
         for (int i = 0; i < Main.maxProjectiles; i++)
         {
             Projectile proj = Main.projectile[i];
             if (!proj.active || !proj.hostile || proj.damage <= 0)
                 continue;
 
+            float dist = Vector2.Distance(Player.Center, proj.Center);
+            if (dist > ProjScanRadius || dist < 1f)
+                continue;
+
+            float hitRadius = Math.Max(proj.width, proj.height) * 0.55f + 56f;
+            var tv = new ThreatVector(proj.Center, proj.velocity, hitRadius, 3.0f, true);
+            float danger = ClosestApproachDanger(Player.Center, Player.velocity, tv, HorizonTicks, out float minDist, out float tti);
+            if (danger <= 0f && dist > 110f)
+                continue;
+
+            threats.Add(tv);
+
             Vector2 toPlayer = Player.Center - proj.Center;
-            float dist = toPlayer.Length();
-            if (dist > 280f || dist < 1f)
-                continue;
-
-            // Check if approaching
-            float approach = Vector2.Dot(proj.velocity, toPlayer);
-            if (approach <= 0f && dist > 90f)
-                continue;
-
-            // Horizontal projectile near player height? Actively jump over it!
-            if (dist < 240f && Math.Abs(toPlayer.Y) < 96f && Math.Abs(proj.velocity.X) > Math.Abs(proj.velocity.Y) * 1.25f)
+            if (dist < 300f && Math.Abs(toPlayer.Y) < 92f && Math.Abs(proj.velocity.X) > Math.Abs(proj.velocity.Y) * 1.15f && tti < 30f)
             {
                 shouldJumpOver = true;
             }
 
-            float weight = 1f / Math.Max(24f, dist);
-            // Push perpendicular to velocity when fast, otherwise radially away
-            Vector2 away = proj.velocity.LengthSquared() > 4f
-                ? (new Vector2(-proj.velocity.Y, proj.velocity.X))
-                : toPlayer;
-            if (Vector2.Dot(away, toPlayer) < 0f)
-                away = -away;
-            away.Normalize();
-            evade += away * (weight * 2.2f);
-            if (dist < nearestThreat) nearestThreat = dist;
+            if (minDist < hitRadius && tti < nearestImminentTti)
+            {
+                nearestImminentTti = tti;
+                nearestImminentDist = dist;
+                nearestRelX = toPlayer;
+            }
         }
 
-        // Threat 2: close contact enemies
+        // Threat 2: close contact enemies & dashing bosses
         for (int i = 0; i < Main.maxNPCs; i++)
         {
             NPC npc = Main.npc[i];
             if (!npc.active || npc.friendly || npc.townNPC || npc.damage <= 0)
                 continue;
 
-            Vector2 toPlayer = Player.Center - npc.Center;
-            float dist = toPlayer.Length();
-            float dangerRadius = Math.Max(npc.width, npc.height) * 0.7f + 130f;
-            if (dist > dangerRadius || dist < 1f)
+            float dist = Vector2.Distance(Player.Center, npc.Center);
+            float dangerRadius = Math.Max(npc.width, npc.height) * 0.7f + 165f;
+            if (dist > dangerRadius + 160f || dist < 1f)
                 continue;
 
-            // Close enemy/boss rushing horizontally near player height? Jump over it!
-            if (dist < dangerRadius * 0.9f && Math.Abs(toPlayer.Y) < 88f && (Player.velocity.Y == 0f || Player.wingTime > 0f))
+            var tv = new ThreatVector(npc.Center, npc.velocity, dangerRadius, npc.boss ? 4.2f : 2.6f, false);
+            float danger = ClosestApproachDanger(Player.Center, Player.velocity, tv, HorizonTicks, out float minDist, out float tti);
+            if (danger <= 0f && dist > dangerRadius)
+                continue;
+
+            threats.Add(tv);
+
+            Vector2 toPlayer = Player.Center - npc.Center;
+            if (dist < dangerRadius * 1.05f && Math.Abs(toPlayer.Y) < 100f && canJump)
             {
                 shouldJumpOver = true;
             }
 
-            toPlayer.Normalize();
-            evade += toPlayer * (1.8f / Math.Max(24f, dist));
-            if (dist < nearestThreat) nearestThreat = dist;
+            if (minDist < dangerRadius && tti < nearestImminentTti)
+            {
+                nearestImminentTti = tti;
+                nearestImminentDist = dist;
+                nearestRelX = toPlayer;
+            }
         }
 
-        if (evade.LengthSquared() > 0.0001f || shouldJumpOver)
+        if (threats.Count == 0)
+            return;
+
+        // Score candidate escape moves so opposite-side threats NEVER cancel out
+        float baseH = Math.Max(6.5f, Math.Abs(Player.maxRunSpeed) * 1.15f);
+        float jumpV = canJump ? -8.5f : 0f;
+        float dropV = grounded ? 2.5f : 7.5f;
+
+        (bool l, bool r, bool j, bool d, Vector2 vel)[] candidates =
         {
-            if (evade.X > 0.015f) { right = true; left = false; }
-            else if (evade.X < -0.015f) { left = true; right = false; }
+            (left, right, jump, drop, new Vector2(right ? baseH : (left ? -baseH : 0f), jump ? jumpV : (drop ? dropV : Player.velocity.Y))),
+            (true,  false, false, false, new Vector2(-baseH, Math.Min(Player.velocity.Y, 2f))),
+            (false, true,  false, false, new Vector2( baseH, Math.Min(Player.velocity.Y, 2f))),
+            (true,  false, true,  false, new Vector2(-baseH, jumpV)),
+            (false, true,  true,  false, new Vector2( baseH, jumpV)),
+            (false, false, true,  false, new Vector2(0f, jumpV)),
+            (true,  false, false, true,  new Vector2(-baseH, dropV)),
+            (false, true,  false, true,  new Vector2( baseH, dropV)),
+            (false, false, false, true,  new Vector2(0f, dropV)),
+        };
 
-            if (shouldJumpOver || evade.Y < -0.012f)
+        float currentScore = float.MaxValue;
+        int bestIdx = 0;
+        float bestScore = float.MaxValue;
+
+        for (int c = 0; c < candidates.Length; c++)
+        {
+            if (candidates[c].j && !canJump)
+                continue;
+
+            float score = 0f;
+            for (int t = 0; t < threats.Count; t++)
             {
-                jump = true;
+                score += ClosestApproachDanger(Player.Center, candidates[c].vel, threats[t], HorizonTicks, out _, out _);
+            }
+
+            // Slight preference to preserve current intent when danger is tied,
+            // and bonus for hopping over horizontal rushes/projectiles.
+            if (c == 0)
+            {
+                score -= 0.08f;
+                currentScore = score;
+            }
+            if (shouldJumpOver && candidates[c].j)
+                score -= 0.25f;
+
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestIdx = c;
+            }
+        }
+
+        // Only override navigation when a meaningful threat exists or a jump-over helps
+        if (currentScore > 0.05f || shouldJumpOver)
+        {
+            var pick = candidates[bestIdx];
+            left = pick.l;
+            right = pick.r;
+            jump = pick.j;
+            drop = pick.d;
+
+            if (jump)
+            {
                 drop = false;
-                if (State.AutoDodgeJumpTicks <= 0 && (Player.velocity.Y == 0f || Player.wingTime > 0f))
-                {
-                    State.AutoDodgeJumpTicks = shouldJumpOver ? 14 : 10;
-                }
+                if (State.AutoDodgeJumpTicks <= 0 && canJump)
+                    State.AutoDodgeJumpTicks = shouldJumpOver ? 16 : 12;
             }
-            else if (evade.Y > 0.02f)
-            {
-                drop = true;
-            }
+        }
 
-            // Trigger shield/accessory dash if an imminent hit is very close
-            if (nearestThreat < 105f && State.DashTicksRemaining <= 0 && Player.dashDelay == 0 && Math.Abs(evade.X) > 0.01f)
-            {
-                State.DashDirection = evade.X >= 0f ? 1 : -1;
-                State.DashTicksRemaining = 4;
-            }
+        // Trigger shield/accessory dash away from the most imminent hit
+        if ((nearestImminentDist < 145f || nearestImminentTti < 12f) && State.DashTicksRemaining <= 0 && Player.dashDelay == 0)
+        {
+            int dashDir = right ? 1 : (left ? -1 : (nearestRelX.X >= 0f ? 1 : -1));
+            State.DashDirection = dashDir;
+            State.DashTicksRemaining = 4;
         }
     }
 
